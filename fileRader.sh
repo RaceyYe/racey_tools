@@ -1,484 +1,472 @@
 #!/bin/bash
+# version 1.3 (2026-12-23): Record moves in a log and undo them with -r; add -n (dry run);
+#                           single built-in parallel engine; stricter argument checks
 # version 1.2 (2024-01-20): Add parallel processing with -j flag
+#
+# Requires bash >= 4.4
 
 set -euo pipefail
+unset CDPATH
 
 #============================================================================
 # DEFAULT VALUES
 #============================================================================
-base_dir="$(pwd)"  # Default to current directory (absolute path)
+readonly PROG="$(basename "$0")"
+readonly LOG_NAME="fileRader_moves.tsv"   # written inside the output directory
+readonly LOG_HEADER=$'raw_path\tcurrent_path'
+
+base_dir="$PWD"
 output_dir=""
 create_output_dir=false
-contained_element=""
-folder_depth=""
-regex_patterns=()
-mode="full"  # Options: full (full path) or base (basename only)
-move_files=false
-copy_files=false
-parallel_jobs=1  # Default to sequential
-exclude_metadata=true  # Always exclude macOS metadata files
+name_regex=""
+max_depth=""
+patterns=()
+format="full"      # full | base
+action="list"      # list | move | copy | reverse
+dry_run=false
+jobs=1
+search_opts=()     # search options given by the user (not valid with --reverse)
 
 #============================================================================
-# USAGE FUNCTION
+# HELPERS
 #============================================================================
+info() { printf '%s\n' "$*" >&2; }
+warn() { printf '  Warning: %s\n' "$*" >&2; }
+die()  { printf 'Error: %s\n' "$*" >&2; exit 1; }
+usage_error() {
+    printf 'Error: %s\nTry: %s --help\n' "$*" "$PROG" >&2
+    exit 2
+}
+
+# True if the path exists, including as a broken symlink
+exists() { [[ -e "$1" || -L "$1" ]]; }
+
 usage() {
     cat << EOF
-Usage: $(basename "$0") [OPTIONS]
+Usage:
+    $PROG [SEARCH OPTIONS]                          list matching files
+    $PROG [SEARCH OPTIONS] -O DIR [-P] {-m | -C}    move or copy them into DIR
+    $PROG -O DIR -r                                 undo the moves into DIR
 
-Find files matching specific patterns in a directory, with optional move/copy to output directory.
+SEARCH OPTIONS:
+    -b, --base-dir DIR       Directory to search (default: current directory)
+    -p, --pattern GLOB...    Filename glob(s); quote them. Any may match (default: "*")
+    -c, --contain REGEX      Also require the filename to match this regex
+                             (plain text such as "sample" works as "contains")
+    -d, --depth NUM          Maximum search depth (1 = only files directly in DIR)
+    -o, --format MODE        Print 'full' paths (default) or 'base' names
+                             (--option is accepted as the old name)
 
-OPTIONS:
-    -b, --base-dir DIR       Base directory to search (default: current directory)
-                             Automatically converted to absolute path
-    -c, --contain ELEMENT    Filter results containing this string (filename only)
-    -d, --depth NUM          Maximum depth to search (e.g., 1, 2, 3)
-    -p, --pattern PATTERNS   Regex patterns to match (can specify multiple)
-    -o, --option MODE        Output mode: 'full' (full path) or 'base' (basename only)
-    -O, --output-dir DIR     Output directory to move/copy found files
-                             (requires -p flag or pre-existing directory)
-    -P, --create-output      Create output directory if it doesn't exist
-                             (must be used with -O/--output-dir)
-    -m, --move               Move files to output directory instead of just listing
-    -C, --copy               Copy files to output directory instead of just listing
-                             (preserves original files)
-    -j, --jobs NUM           Number of parallel jobs for copy/move (default: 1)
-                             Use -j 4 for 4 parallel copies, -j 0 for auto-detect
-    -h, --help               Display this help message
+ACTIONS (choose at most one; default is to list):
+    -m, --move               Move files into the output directory and record them
+                             in DIR/$LOG_NAME
+    -C, --copy               Copy files into the output directory
+    -r, --reverse            Move every file recorded in DIR/$LOG_NAME
+                             back to its raw path, then delete the log
+
+ACTION OPTIONS:
+    -O, --output-dir DIR     Output directory (required by -m, -C and -r)
+    -P, --create-output      Create the output directory if it doesn't exist
+    -j, --jobs NUM           Parallel transfers (default: 1; 0 = number of CPU cores)
+    -n, --dry-run            Show what would be done without changing anything
+    -h, --help               Show this help
 
 NOTES:
-    - Full paths are always shown from root (/) when using --option full
-    - When using -O/--output-dir without -P, the directory must already exist
-    - Using -m/--move or -C/--copy requires -O/--output-dir to be specified
-    - -m and -C are mutually exclusive (cannot use both)
-    - Multiple patterns can be specified after -p/--pattern
-    - macOS metadata files (._* and .DS_Store) are automatically excluded
-    - Parallel processing (-j) requires GNU Parallel for best performance
+    - Existing files are never overwritten; they are skipped with a warning.
+    - Files land directly in DIR, so two files with the same name cannot both be
+      moved/copied: the first (in sorted order) wins, the other stays in place.
+    - The move log has two tab-separated columns: raw_path, current_path.
+      Repeated moves into the same DIR add to it, and -r undoes all of them.
+    - If some files cannot be restored, the log is kept with only those entries,
+      so you can fix the cause and run -r again.
+    - macOS/Windows metadata (._*, .DS_Store, Thumbs.db) is always ignored.
+    - File lists go to stdout; messages go to stderr.
 
 EXAMPLES:
-    # Find all R1 fastq files in current directory (absolute paths)
-    $(basename "$0") -p "*R1*.fq"
-    
-    # Find R1 and R2 files, output basenames only
-    $(basename "$0") -p "*R1*.fq" "*R2*.fq" -o base
-    
-    # Search specific directory with depth limit
-    $(basename "$0") -b /data/fastq -d 2 -p "*.fastq.gz"
-    
-    # Find files containing "sample" in the name
-    $(basename "$0") -p "*.fq" -c sample
-    
-    # Find files and move to existing output directory
-    $(basename "$0") -p "*.fastq.gz" -O /data/processed -m
-    
-    # Find files and copy to existing output directory (preserve originals)
-    $(basename "$0") -p "*.fastq.gz" -O /data/backup -C
-    
-    # Copy files using 8 parallel jobs (faster)
-    $(basename "$0") -p "*.fastq.gz" -O /data/backup -C -j 8
-    
-    # Copy with auto-detected optimal parallel jobs
-    $(basename "$0") -p "*.fastq.gz" -O /data/backup -C -j 0
-    
-    # Find files and move to new output directory (create if needed)
-    $(basename "$0") -b /data/raw -p "*.fq" -O /data/cleaned -P -m
-    
-    # Find R1 files in subdirectories and copy to output with parallel
-    $(basename "$0") -b /data/fastq -d 3 -p "*R1*.fq.gz" -O /data/R1_files -P -C -j 4
-
+    $PROG -p "*R1*.fq" "*R2*.fq" -o base
+    $PROG -b /data/fastq -d 2 -p "*.fastq.gz" -c sample
+    $PROG -b /data/raw -p "*.fq" -O /data/cleaned -P -m -n    # preview
+    $PROG -b /data/raw -p "*.fq" -O /data/cleaned -P -m       # move
+    $PROG -O /data/cleaned -r                                 # undo
+    $PROG -p "*.fastq.gz" -O /data/backup -C -j 8
 EOF
-    exit 1
 }
 
 #============================================================================
 # ARGUMENT PARSING
 #============================================================================
+set_action() {
+    [[ "$action" == list || "$action" == "$1" ]] ||
+        usage_error "--$action and --$1 cannot be used together"
+    action="$1"
+}
+
 while [[ $# -gt 0 ]]; do
-    case $1 in
-        -b|--base-dir)
-            base_dir="$2"
-            shift 2
-            ;;
-        -c|--contain)
-            contained_element="$2"
-            shift 2
-            ;;
-        -d|--depth)
-            folder_depth="$2"
-            shift 2
-            ;;
+    # Accept --option=value as well as --option value
+    if [[ "$1" == --*=* ]]; then
+        set -- "${1%%=*}" "${1#*=}" "${@:2}"
+    fi
+
+    # Options that need a value
+    case "$1" in
+        -b|--base-dir|-c|--contain|-d|--depth|-p|--pattern|-o|--format|--option|-O|--output-dir|-j|--jobs)
+            [[ $# -ge 2 && -n "$2" ]] || usage_error "$1 requires a value" ;;
+    esac
+
+    case "$1" in
+        -b|--base-dir)          base_dir="$2";   search_opts+=("$1"); shift 2 ;;
+        -c|--contain)           name_regex="$2"; search_opts+=("$1"); shift 2 ;;
+        -d|--depth)             max_depth="$2";  search_opts+=("$1"); shift 2 ;;
+        -o|--format|--option)   format="$2";     search_opts+=("$1"); shift 2 ;;
         -p|--pattern)
-            regex_patterns=()  # Clear defaults
+            search_opts+=("$1")
+            [[ "$2" != -* ]] || usage_error "$1 requires a value"
             shift
-            while [[ $# -gt 0 && ! "$1" =~ ^- ]]; do
-                regex_patterns+=("$1")
+            while [[ $# -gt 0 && "$1" != -* ]]; do
+                patterns+=("$1")
                 shift
             done
             ;;
-        -o|--option)
-            mode="$2"
-            shift 2
-            ;;
-        -O|--output-dir)
-            output_dir="$2"
-            shift 2
-            ;;
-        -P|--create-output)
-            create_output_dir=true
-            shift
-            ;;
-        -m|--move)
-            move_files=true
-            shift
-            ;;
-        -C|--copy)
-            copy_files=true
-            shift
-            ;;
-        -j|--jobs)
-            parallel_jobs="$2"
-            shift 2
-            ;;
-        -h|--help)
-            usage
-            ;;
-        *)
-            echo "Error: Unknown option $1"
-            usage
-            ;;
+        -O|--output-dir)        output_dir="$2"; shift 2 ;;
+        -j|--jobs)              jobs="$2";       shift 2 ;;
+        -P|--create-output)     create_output_dir=true; shift ;;
+        -m|--move)              set_action move;        shift ;;
+        -C|--copy)              set_action copy;        shift ;;
+        -r|--reverse)           set_action reverse;     shift ;;
+        -n|--dry-run)           dry_run=true;           shift ;;
+        -h|--help)              usage; exit 0 ;;
+        *)                      usage_error "Unknown argument: $1" ;;
     esac
 done
 
 #============================================================================
-# PATH NORMALIZATION
-#============================================================================
-# Convert base_dir to absolute path
-if [[ ! "$base_dir" =~ ^/ ]]; then
-    base_dir="$(cd "$base_dir" 2>/dev/null && pwd)" || {
-        echo "Error: Cannot access directory '$base_dir'" >&2
-        exit 1
-    }
-fi
-
-# Convert output_dir to absolute path if specified
-if [[ -n "$output_dir" ]]; then
-    if [[ ! "$output_dir" =~ ^/ ]]; then
-        # If relative path, make it absolute from current working directory
-        output_dir="$(cd "$(dirname "$output_dir")" 2>/dev/null && pwd)/$(basename "$output_dir")" || {
-            # If parent doesn't exist, create absolute path from pwd
-            output_dir="$(pwd)/$output_dir"
-        }
-    fi
-    # Remove trailing slash if present
-    output_dir="${output_dir%/}"
-fi
-
-#============================================================================
 # VALIDATION
 #============================================================================
-# Check if base directory exists
-if [[ ! -d "$base_dir" ]]; then
-    echo "Error: Directory '$base_dir' does not exist" >&2
-    exit 1
+[[ "$format" == full || "$format" == base ]] ||
+    usage_error "--format must be 'full' or 'base', not '$format'"
+[[ -z "$max_depth" || "$max_depth" =~ ^[0-9]+$ ]] ||
+    usage_error "--depth must be a non-negative integer, not '$max_depth'"
+[[ "$jobs" =~ ^[0-9]+$ ]] ||
+    usage_error "--jobs must be a non-negative integer, not '$jobs'"
+jobs=$((10#$jobs))
+
+if [[ -n "$name_regex" ]]; then
+    regex_status=0
+    [[ "" =~ $name_regex ]] 2>/dev/null || regex_status=$?
+    [[ $regex_status -ne 2 ]] || usage_error "--contain is not a valid regex: $name_regex"
 fi
 
-# Validate mode option
-if [[ "$mode" != "full" && "$mode" != "base" ]]; then
-    echo "Error: Invalid mode '$mode'. Must be 'full' or 'base'" >&2
-    exit 1
+if [[ "$action" != list && -z "$output_dir" ]]; then
+    usage_error "--$action requires -O/--output-dir"
+fi
+if [[ "$create_output_dir" == true && "$action" != move && "$action" != copy ]]; then
+    usage_error "--create-output only applies to --move or --copy"
+fi
+if [[ "$action" == reverse && ${#search_opts[@]} -gt 0 ]]; then
+    usage_error "--reverse restores everything in the log; it cannot be combined with ${search_opts[*]}"
 fi
 
-# Validate parallel jobs
-if [[ ! "$parallel_jobs" =~ ^[0-9]+$ ]]; then
-    echo "Error: -j/--jobs must be a positive integer or 0 for auto" >&2
-    exit 1
+if [[ $jobs -eq 0 ]]; then
+    jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 fi
-
-# Auto-detect optimal parallel jobs
-if [[ "$parallel_jobs" -eq 0 ]]; then
-    if command -v nproc &> /dev/null; then
-        parallel_jobs=$(nproc)
-    elif command -v sysctl &> /dev/null; then
-        parallel_jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
-    else
-        parallel_jobs=4
-    fi
-    echo "Auto-detected $parallel_jobs CPU cores" >&2
-fi
-
-# Validate output directory options
-if [[ "$create_output_dir" == true && -z "$output_dir" ]]; then
-    echo "Error: -P/--create-output requires -O/--output-dir to be specified" >&2
-    exit 1
-fi
-
-if [[ "$move_files" == true && -z "$output_dir" ]]; then
-    echo "Error: -m/--move requires -O/--output-dir to be specified" >&2
-    exit 1
-fi
-
-if [[ "$copy_files" == true && -z "$output_dir" ]]; then
-    echo "Error: -C/--copy requires -O/--output-dir to be specified" >&2
-    exit 1
-fi
-
-if [[ "$move_files" == true && "$copy_files" == true ]]; then
-    echo "Error: -m/--move and -C/--copy are mutually exclusive" >&2
-    exit 1
-fi
-
-if [[ -n "$output_dir" ]]; then
-    if [[ "$create_output_dir" == true ]]; then
-        # Create output directory if it doesn't exist
-        if [[ ! -d "$output_dir" ]]; then
-            echo "Creating output directory: $output_dir"
-            mkdir -p "$output_dir" || {
-                echo "Error: Failed to create output directory '$output_dir'" >&2
-                exit 1
-            }
-        fi
-    else
-        # Check that output directory exists
-        if [[ ! -d "$output_dir" ]]; then
-            echo "Error: Output directory '$output_dir' does not exist" >&2
-            echo "Use -P/--create-output flag to create it automatically" >&2
-            exit 1
-        fi
-    fi
-fi
-
-# If no patterns specified, use a default
-if [[ ${#regex_patterns[@]} -eq 0 ]]; then
-    regex_patterns=("*")
-fi
+[[ ${#patterns[@]} -gt 0 ]] || patterns=("*")
 
 #============================================================================
-# BUILD FIND COMMAND
+# TRANSFER ENGINE
 #============================================================================
-find_cmd="find \"$base_dir\""
+# Works on two parallel arrays, src[i] -> dst[i], and fills done_ok[i] for each
+# transfer that succeeded. Each transfer runs as a background job, which ignores
+# Ctrl-C: on interrupt no new transfer starts and running ones finish, so no
+# truncated file is left behind.
+src=()
+dst=()
+done_ok=()
+failed=0
+interrupted=false
+tmp_dir=""
+trap '[[ -z "$tmp_dir" ]] || rm -rf "$tmp_dir"' EXIT
 
-# Add depth limit if specified
-if [[ -n "$folder_depth" ]]; then
-    find_cmd="$find_cmd -maxdepth $folder_depth"
-fi
+on_interrupt() {
+    interrupted=true
+    trap - INT TERM    # a second Ctrl-C stops the script immediately
+    info "Interrupted: waiting for running transfers to finish..."
+}
 
-# Add type filter (files only)
-find_cmd="$find_cmd -type f"
+transfer_one() {
+    local cmd="$1" from="$2" to="$3" fail_marker="$4"
+    if [[ ! -d "${to%/*}/" ]] && ! mkdir -p -- "${to%/*}/"; then
+        : > "$fail_marker"
+    # -n: never overwrite. Some versions report success when they skip a file,
+    # so for a move also check that the source is gone.
+    elif "$cmd" -n -- "$from" "$to" && { [[ "$cmd" == cp ]] || ! exists "$from"; }; then
+        info "  $from -> $to"
+        return
+    else
+        : > "$fail_marker"
+    fi
+    info "  Error: $cmd failed: $from -> $to"
+}
 
-# Exclude macOS metadata files
-if [[ "$exclude_metadata" == true ]]; then
-    find_cmd="$find_cmd ! -name \"._*\" ! -name \".DS_Store\" ! -name \"Thumbs.db\""
-fi
+run_transfers() {
+    local cmd="$1" i started=0 running=0
+    tmp_dir=$(mktemp -d)
+    trap on_interrupt INT TERM
 
-# Add pattern matching
-if [[ ${#regex_patterns[@]} -gt 0 ]]; then
-    find_cmd="$find_cmd \("
-    for i in "${!regex_patterns[@]}"; do
-        if [[ $i -gt 0 ]]; then
-            find_cmd="$find_cmd -o"
+    for i in "${!src[@]}"; do
+        if [[ $running -ge $jobs ]]; then
+            wait -n || true
+            running=$((running - 1))
         fi
-        find_cmd="$find_cmd -name \"${regex_patterns[$i]}\""
+        [[ "$interrupted" == false ]] || break
+        transfer_one "$cmd" "${src[i]}" "${dst[i]}" "$tmp_dir/$i" &
+        running=$((running + 1))
+        started=$((started + 1))
     done
-    find_cmd="$find_cmd \)"
-fi
+    wait || true
+    [[ "$interrupted" == false ]] || wait || true    # the signal cut the first wait short
+    trap - INT TERM
 
-#============================================================================
-# DISPLAY SEARCH INFO
-#============================================================================
-echo "=== File Search ===" >&2
-echo "Search directory: $base_dir" >&2
-if [[ -n "$folder_depth" ]]; then
-    echo "Max depth: $folder_depth" >&2
-fi
-echo "Patterns: ${regex_patterns[*]}" >&2
-if [[ -n "$contained_element" ]]; then
-    echo "Contains filter: $contained_element" >&2
-fi
-if [[ -n "$output_dir" ]]; then
-    echo "Output directory: $output_dir" >&2
-    if [[ "$move_files" == true ]]; then
-        echo "Action: MOVE files" >&2
-    elif [[ "$copy_files" == true ]]; then
-        echo "Action: COPY files (preserving originals)" >&2
-    else
-        echo "Action: LIST only (use -m to move, -C to copy)" >&2
-    fi
-    if [[ "$move_files" == true || "$copy_files" == true ]]; then
-        echo "Parallel jobs: $parallel_jobs" >&2
-    fi
-fi
-echo "" >&2
-
-#============================================================================
-# COLLECT AND FILTER FILES
-#============================================================================
-echo "Finding and filtering files..." >&2
-
-# Use temp file to store filtered file list
-temp_file=$(mktemp)
-trap 'rm -f "$temp_file"' EXIT
-
-# Execute find and filter
-eval "$find_cmd" | sort | while IFS= read -r filepath; do
-    filename="$(basename "$filepath")"
-    
-    # Apply contain filter if specified (only check filename, not full path)
-    if [[ -n "$contained_element" ]]; then
-        if [[ ! "$filename" =~ $contained_element ]]; then
-            continue
+    for ((i = 0; i < started; i++)); do
+        if [[ -e "$tmp_dir/$i" ]]; then
+            failed=$((failed + 1))
+        else
+            done_ok[i]=1
         fi
-    fi
-    
-    # Output based on mode
-    if [[ "$mode" == "base" ]]; then
-        echo "$filename"
+    done
+}
+
+print_plan() {
+    local i
+    for i in "${!src[@]}"; do
+        info "  ${src[i]} -> ${dst[i]}"
+    done
+}
+
+finish() {
+    [[ "$interrupted" == false ]] || exit 130
+    [[ $failed -eq 0 ]] || exit 1
+    exit 0
+}
+
+#============================================================================
+# MOVE LOG
+#============================================================================
+# Replace the log with the given lines, or delete it if there are none
+rewrite_log() {
+    if [[ $# -eq 0 ]]; then
+        rm -f -- "$log_file"
     else
-        echo "$filepath"
+        printf '%s\n' "$LOG_HEADER" "$@" > "$log_file.tmp"
+        mv -f -- "$log_file.tmp" "$log_file"
     fi
-    
-    # Store filepath for potential copy/move
-    echo "$filepath" >> "$temp_file"
-done
+}
+
+read_log() {    # fills log_lines
+    local header
+    { IFS= read -r header && mapfile -t log_lines; } < "$log_file" || true
+    [[ "${header:-}" == "$LOG_HEADER" ]] || die "Not a $PROG move log: $log_file"
+}
+
+# The log is written before any file moves, so even a killed run can be undone
+log_planned_moves() {
+    local i
+    if [[ -s "$log_file" ]]; then
+        read_log    # refuse to append to an unrelated file
+    else
+        printf '%s\n' "$LOG_HEADER" > "$log_file" || die "Cannot write $log_file"
+    fi
+    for i in "${!src[@]}"; do
+        printf '%s\t%s\n' "${src[i]}" "${dst[i]}"
+    done >> "$log_file" || die "Cannot write $log_file"
+}
+
+# Remove this run's entries for files that did not move
+drop_unmoved_from_log() {
+    local i line keep=()
+    local -A unmoved=()
+    for i in "${!src[@]}"; do
+        [[ -n "${done_ok[i]:-}" ]] || unmoved["${src[i]}"$'\t'"${dst[i]}"]=1
+    done
+    [[ ${#unmoved[@]} -gt 0 ]] || return 0
+    read_log
+    for line in "${log_lines[@]}"; do
+        [[ -n "${unmoved[$line]:-}" ]] || keep+=("$line")
+    done
+    rewrite_log "${keep[@]}"
+}
 
 #============================================================================
-# PROCESS FILES (COPY/MOVE)
+# REVERSE
 #============================================================================
-file_count=$(wc -l < "$temp_file")
+reverse_moves() {
+    local i line raw current keep=() conflicts=0 missing=0
+    local -A claimed=()
 
-if [[ "$move_files" == true || "$copy_files" == true ]]; then
-    echo "" >&2
-    echo "Processing $file_count files..." >&2
-    
-    if [[ $file_count -eq 0 ]]; then
-        echo "No files to process" >&2
+    [[ -f "$log_file" ]] || die "No move log found: $log_file"
+    read_log
+
+    # Newest first, so that the latest record of a path takes precedence
+    for ((i = ${#log_lines[@]} - 1; i >= 0; i--)); do
+        line="${log_lines[i]}"
+        raw="${line%%$'\t'*}"
+        current="${line#*$'\t'}"
+        [[ "$line" == /*$'\t'/* ]] || die "Malformed entry at $log_file:$((i + 2))"
+
+        if [[ -n "${claimed[c:$current]:-}" || -n "${claimed[r:$raw]:-}" ]]; then
+            continue    # superseded by a newer entry; settled after the transfers
+        elif ! exists "$current"; then
+            # Raw path present: already back in place, nothing to do
+            exists "$raw" || { warn "Missing, cannot restore: $current"; missing=$((missing + 1)); }
+        elif exists "$raw"; then
+            warn "Raw path is occupied, not restoring: $raw"
+            conflicts=$((conflicts + 1))
+        else
+            claimed["c:$current"]=1
+            claimed["r:$raw"]=1
+            src+=("$current")
+            dst+=("$raw")
+        fi
+    done
+
+    info "=== Reverse: ${#src[@]} file(s) to restore from $log_file ==="
+    if [[ "$dry_run" == true ]]; then
+        print_plan
+        info "Dry run: nothing was changed"
         exit 0
     fi
-    
-    # Function for parallel processing
-    process_files() {
-        local action="$1"  # "cp" or "mv"
-        local output_dir="$2"
-        local temp_file="$3"
-        local max_jobs="$4"
-        
-        if [[ $max_jobs -eq 1 ]]; then
-            # Sequential processing
-            while IFS= read -r filepath; do
-                filename="$(basename "$filepath")"
-                dest_path="$output_dir/$filename"
-                
-                if [[ -e "$dest_path" ]]; then
-                    echo "  Warning: Destination exists, skipping: $dest_path" >&2
-                else
-                    $action "$filepath" "$dest_path" && {
-                        echo "  ${action^^} to: $dest_path" >&2
-                    } || {
-                        echo "  Error: Failed to $action: $filepath" >&2
-                    }
-                fi
-            done < "$temp_file"
-        else
-            # Parallel processing with background jobs
-            local job_count=0
-            local pids=()
-            
-            while IFS= read -r filepath; do
-                filename="$(basename "$filepath")"
-                dest_path="$output_dir/$filename"
-                
-                if [[ -e "$dest_path" ]]; then
-                    echo "  Warning: Destination exists, skipping: $dest_path" >&2
-                    continue
-                fi
-                
-                # Launch background job
-                (
-                    if $action "$filepath" "$dest_path"; then
-                        echo "  ${action^^} to: $dest_path" >&2
-                    else
-                        echo "  Error: Failed to $action: $filepath" >&2
-                    fi
-                ) &
-                
-                pids+=($!)
-                ((job_count++))
-                
-                # Control number of parallel jobs
-                if [[ $job_count -ge $max_jobs ]]; then
-                    # Wait for any job to finish
-                    wait -n 2>/dev/null || true
-                    ((job_count--))
-                fi
-            done < "$temp_file"
-            
-            # Wait for all remaining jobs
-            for pid in "${pids[@]}"; do
-                wait "$pid" 2>/dev/null || true
-            done
+    run_transfers mv
+
+    # Keep only entries that are still not back at their raw path
+    for line in "${log_lines[@]}"; do
+        raw="${line%%$'\t'*}"
+        current="${line#*$'\t'}"
+        if exists "$current" || ! exists "$raw"; then
+            keep+=("$line")
         fi
-    }
-    
-    # Check for GNU Parallel (preferred method)
-    if command -v parallel &> /dev/null && [[ $parallel_jobs -gt 1 ]]; then
-        echo "Using GNU Parallel with $parallel_jobs jobs..." >&2
-        
-        if [[ "$copy_files" == true ]]; then
-            # Filter out existing files first
-            awk -v outdir="$output_dir" '{
-                file=$0
-                gsub(/.*\//, "", file)
-                if (!system("test -e " outdir "/" file)) {
-                    print "Warning: Destination exists, skipping: " outdir "/" file > "/dev/stderr"
-                } else {
-                    print
-                }
-            }' "$temp_file" | parallel -j "$parallel_jobs" --bar \
-                'cp {} '"$output_dir"'/ && echo "  COPIED to: '"$output_dir"'/{/}" >&2'
-        elif [[ "$move_files" == true ]]; then
-            awk -v outdir="$output_dir" '{
-                file=$0
-                gsub(/.*\//, "", file)
-                if (!system("test -e " outdir "/" file)) {
-                    print "Warning: Destination exists, skipping: " outdir "/" file > "/dev/stderr"
-                } else {
-                    print
-                }
-            }' "$temp_file" | parallel -j "$parallel_jobs" --bar \
-                'mv {} '"$output_dir"'/ && echo "  MOVED to: '"$output_dir"'/{/}" >&2'
+    done
+    rewrite_log "${keep[@]}"
+
+    info ""
+    info "=== Summary ==="
+    info "Restored: ${#done_ok[@]}, occupied: $conflicts, missing: $missing, failed: $failed"
+    if [[ ${#keep[@]} -eq 0 ]]; then
+        info "Move log deleted: $log_file"
+    else
+        info "Move log kept with ${#keep[@]} unrestored entries: $log_file"
+        failed=$((failed + conflicts + missing))
+    fi
+    finish
+}
+
+#============================================================================
+# RESOLVE DIRECTORIES
+#============================================================================
+if [[ -n "$output_dir" ]]; then
+    [[ "$output_dir" == /* ]] || output_dir="$PWD/$output_dir"
+    if [[ ! -d "$output_dir" ]]; then
+        ! exists "$output_dir" || die "Output path is not a directory: $output_dir"
+        if [[ "$create_output_dir" == false ]]; then
+            [[ "$action" != move && "$action" != copy ]] ||
+                die "Output directory does not exist: $output_dir (use -P to create it)"
+            die "Output directory does not exist: $output_dir"
         fi
     else
-        # Fallback to built-in parallel or sequential
-        if [[ $parallel_jobs -gt 1 ]]; then
-            echo "Using built-in parallel processing with $parallel_jobs jobs..." >&2
-            echo "Tip: Install GNU Parallel for better performance and progress bar" >&2
-        else
-            echo "Using sequential processing..." >&2
-        fi
-        
-        if [[ "$copy_files" == true ]]; then
-            process_files "cp" "$output_dir" "$temp_file" "$parallel_jobs"
-        elif [[ "$move_files" == true ]]; then
-            process_files "mv" "$output_dir" "$temp_file" "$parallel_jobs"
-        fi
+        resolved="$(cd -- "$output_dir" 2>/dev/null && pwd)" || die "Cannot access directory: $output_dir"
+        output_dir="$resolved"
+    fi
+fi
+log_file="$output_dir/$LOG_NAME"
+
+[[ "$action" != reverse ]] || reverse_moves
+
+resolved="$(cd -- "$base_dir" 2>/dev/null && pwd)" || die "Cannot access directory: $base_dir"
+base_dir="$resolved"
+
+#============================================================================
+# FIND FILES
+#============================================================================
+info "=== File Search ==="
+info "Search directory: $base_dir${max_depth:+ (max depth $max_depth)}"
+info "Patterns: ${patterns[*]}${name_regex:+ | filename matches: $name_regex}"
+[[ "$action" == list ]] || info "Action: $action to $output_dir (jobs: $jobs)"
+info ""
+
+find_args=(-H "$base_dir")
+[[ -z "$max_depth" ]] || find_args+=(-maxdepth "$max_depth")
+find_args+=(-type f ! -name '._*' ! -name .DS_Store ! -name Thumbs.db ! -name "$LOG_NAME" '(')
+for i in "${!patterns[@]}"; do
+    [[ $i -eq 0 ]] || find_args+=(-o)
+    find_args+=(-name "${patterns[i]}")
+done
+find_args+=(')' -print0)
+
+mapfile -d '' -t candidates < <(find "${find_args[@]}" | sort -z)
+wait "$!" || warn "The search reported errors; results may be incomplete"
+
+files=()
+for path in "${candidates[@]}"; do
+    name="${path##*/}"
+    [[ -z "$name_regex" || "$name" =~ $name_regex ]] || continue
+    # Files already in the output directory have nowhere to go
+    [[ "$action" == list || "${path%/*}" != "$output_dir" ]] || continue
+    files+=("$path")
+    if [[ "$format" == base ]]; then printf '%s\n' "$name"; else printf '%s\n' "$path"; fi
+done
+info "Files found: ${#files[@]}"
+
+if [[ "$action" == list ]]; then
+    [[ -z "$output_dir" ]] || info "Listed only: add -m to move or -C to copy"
+    exit 0
+fi
+
+#============================================================================
+# MOVE / COPY
+#============================================================================
+skipped=0
+declare -A planned=()
+for path in "${files[@]}"; do
+    target="$output_dir/${path##*/}"
+    if [[ "$action" == move && "$path$target" == *[$'\t\n']* ]]; then
+        warn "Tab or newline in path cannot be logged, skipping: $path"
+    elif exists "$target"; then
+        warn "Destination exists, skipping: $path"
+    elif [[ -n "${planned[$target]:-}" ]]; then
+        warn "Same name as ${planned[$target]}, skipping: $path"
+    else
+        planned["$target"]="$path"
+        src+=("$path")
+        dst+=("$target")
+        continue
+    fi
+    skipped=$((skipped + 1))
+done
+
+if [[ "$dry_run" == true ]]; then
+    info "Would $action ${#src[@]} file(s), skip $skipped:"
+    print_plan
+    info "Dry run: nothing was changed"
+    exit 0
+fi
+
+if [[ ${#src[@]} -gt 0 ]]; then
+    mkdir -p -- "$output_dir" || die "Cannot create output directory: $output_dir"
+    if [[ "$action" == move ]]; then
+        log_planned_moves
+        run_transfers mv
+        drop_unmoved_from_log
+    else
+        run_transfers cp
     fi
 fi
 
 #============================================================================
 # SUMMARY
 #============================================================================
-if [[ -n "$output_dir" ]]; then
-    echo "" >&2
-    echo "=== Summary ===" >&2
-    if [[ "$move_files" == true || "$copy_files" == true ]]; then
-        actual_count=$(find "$output_dir" -maxdepth 1 -type f ! -name "._*" ! -name ".DS_Store" | wc -l)
-        echo "Files found: $file_count" >&2
-        echo "Files in output directory: $actual_count" >&2
-        if [[ "$move_files" == true ]]; then
-            echo "Original files have been moved" >&2
-        elif [[ "$copy_files" == true ]]; then
-            echo "Original files have been preserved" >&2
-        fi
-    else
-        echo "Files found: $file_count" >&2
-        echo "Use -m/--move flag to move files, or -C/--copy flag to copy files" >&2
-    fi
+info ""
+info "=== Summary ==="
+info "Done ($action): ${#done_ok[@]}, skipped: $skipped, failed: $failed"
+if [[ "$action" == move && ${#done_ok[@]} -gt 0 ]]; then
+    info "Move log: $log_file"
+    info "Undo with: $PROG -O $(printf '%q' "$output_dir") -r"
 fi
+finish
